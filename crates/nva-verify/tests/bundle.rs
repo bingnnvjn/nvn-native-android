@@ -948,6 +948,38 @@ fn bundle_partial_evidence_exits_2() {
 }
 
 #[test]
+fn bundle_log_error_exits_2() {
+    let root = TempDir::new("log-error-root");
+    let work = TempDir::new("log-error-work");
+    // The app records why it could not tie the log to this run. Even if the
+    // log happens to parse, the run is not a pass.
+    let evidence = String::from_utf8(evidence_json("Fake Model"))
+        .expect("utf-8 evidence")
+        .replacen('}', ",\"log_error\":\"nva-shell.log is missing\"}", 1)
+        .into_bytes();
+    let raw = raw_frame(GREEN_PIXEL);
+    let log = format!("{RUN_HEADER}{ATTACH_SNAPSHOT}{DETACH_SNAPSHOT}").into_bytes();
+    let files: Vec<(&str, &[u8])> = vec![
+        ("m0b.json", &evidence),
+        ("screen.raw", &raw),
+        ("nva-shell.log", &log),
+    ];
+    let bundle = write_bundle(work.path(), &evidence, &raw, &log, &files);
+
+    let output = run_bundle(root.path(), &bundle, None);
+    let code = exit_code(&output);
+    let stderr = stderr(&output);
+    assert_eq!(
+        code, 2,
+        "a recorded log problem is not a pass; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("log problem") || stderr.contains("log_error"),
+        "the reason must name the log problem; stderr: {stderr}"
+    );
+}
+
+#[test]
 fn bundle_with_scenario_exits_2() {
     let root = TempDir::new("both-carriers-root");
     let work = TempDir::new("both-carriers-work");

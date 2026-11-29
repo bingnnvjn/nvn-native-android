@@ -233,6 +233,24 @@ static int shell_count_runs(const char *path)
     return runs;
 }
 
+/* The on-disk size of one log file, 0 when it cannot be opened (#109). */
+static unsigned long shell_file_bytes(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (f == NULL) {
+        return 0;
+    }
+    unsigned long bytes = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long at = ftell(f);
+        if (at > 0) {
+            bytes = (unsigned long)at;
+        }
+    }
+    fclose(f);
+    return bytes;
+}
+
 /*
  * Rename to `.1` and reopen. Called from the writer, so it must not log through
  * the file it is closing — `shell_log` writes to logcat only while the file is
@@ -582,6 +600,32 @@ Java_com_bingnnvjn_nva_ShellNative_shellStatsJson(JNIEnv *env, jclass clazz)
         return NULL;
     }
     return (*env)->NewStringUTF(env, json);
+}
+
+/*
+ * Log diagnostics for the acceptance evidence (#109): `path|bytes|has_run|open`.
+ *
+ * Read-only. It exists because a device run reported a missing log while the
+ * runtime clearly ran, so the acceptance JSON records what the C side sees:
+ * the path it would use, the file's on-disk size, whether it has a run header,
+ * and whether the writer currently holds it open. A path that is set with
+ * `open=0` or `bytes=0` says the file was never created, which is different
+ * from a path that is empty (no data dir at all).
+ */
+JNIEXPORT jstring JNICALL
+Java_com_bingnnvjn_nva_ShellNative_shellLogInfo(JNIEnv *env, jclass clazz)
+{
+    (void)clazz;
+    const char *path = g_log_path[0] != '\0' ? g_log_path : "";
+    unsigned long bytes = path[0] != '\0' ? shell_file_bytes(path) : 0;
+    int has_run = path[0] != '\0' && shell_count_runs(path) > 0 ? 1 : 0;
+    int open = g_log_file != NULL ? 1 : 0;
+    char info[SHELL_LOG_PATH + 32];
+    int n = snprintf(info, sizeof info, "%s|%lu|%d|%d", path, bytes, has_run, open);
+    if (n <= 0 || (size_t)n >= sizeof info) {
+        return NULL;
+    }
+    return (*env)->NewStringUTF(env, info);
 }
 
 JNIEXPORT jint JNICALL

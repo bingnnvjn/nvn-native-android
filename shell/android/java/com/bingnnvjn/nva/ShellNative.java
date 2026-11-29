@@ -45,6 +45,13 @@ public final class ShellNative {
      */
     public static native String shellStatsJson();
 
+    /**
+     * Read-only log diagnostics: {@code "<path>|<bytes>|<has_run>|<open>"}.
+     * Used by the acceptance evidence to say why a log is missing; the path is
+     * app-private and stays in the private evidence JSON.
+     */
+    public static native String shellLogInfo();
+
     public static native int appCreate(String dataDir);
 
     public static native int appStart();

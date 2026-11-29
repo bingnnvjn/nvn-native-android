@@ -278,7 +278,8 @@ adb logcat -d -s nva-stats          # run 之后只取快照
 1. 打开应用，点「M0b 验收」。主界面先 `appDestroy` 再启动独立的
    `M0bCheckActivity`，所以验收运行有自己的 `=== run` 头和 `generation=1`。
 2. 验收屏 attach 一个 `SurfaceView`，运行时照常出首帧；应用等 `presents >= 1`
-   后用 **PixelCopy** 取窗口中心（不需要权限），同时把整帧写成 `screen.raw`。
+   后用 **PixelCopy** 取窗口中心（不需要权限），把**同一次读到的** ARGB 值
+   写成 `screen.raw`（16 字节，不复制整帧，也不再读第二遍 bitmap）。
 3. 屏幕提示「请按一次 HOME 键」。按 HOME 触发 `onStop` / `surfaceDestroyed`：
    应用 detach 窗口，运行时的 detach 快照与 `detached_submit` 信号照 §9 写进
    `nva-shell.log`；证据升级为 `complete`。
@@ -289,7 +290,7 @@ adb logcat -d -s nva-stats          # run 之后只取快照
 
 | 条目 | 内容 |
 |---|---|
-| `m0b.json` | 身份字段、`m0a_machine_green`、attach/detach 计数、`pixel_rgba`、`pixel_sampled` / `pixel_error`、`detached_submit`、`crashed`、`evidence`（`partial` / `complete`）、`run_id`、`ts_utc` |
+| `m0b.json` | 身份字段、`m0a_machine_green`、attach/detach 计数、`pixel_rgba`、`pixel_sampled` / `pixel_error`、`detached_submit`、`crashed`、`evidence`（`partial` / `complete`）、`run_id`、`ts_utc`；私有诊断 `app_create_status`、`log_path`、`log_bytes`、`log_has_run_header`、`log_open` |
 | `screen.raw` | **16 字节**：`u32 width=1 / u32 height=1 / u32 format=1` + 窗口中心像素的 ARGB int 小端 4 字节（字节序 B,G,R,A）。只写中心像素，不复制整帧（1080×2400 的整帧拷贝是 ~10 MB 分配，真机上失败过）；PC 按 u32 小端读回 ARGB。 |
 | `nva-shell.log` | §3–§9 的同一份文件；PC 只解析**最后一个 `=== run`** 之后的快照（跨 run 计数会归零） |
 | `sha256.txt` | `<hex>  <文件名>`，按文件名升序；PC 用系统 `sha256sum` 逐项校验 |
@@ -311,13 +312,23 @@ nva-verify device --from-bundle <zip> --private-root <path> [--json <out>]
   `=== run` 头、且含本次 `acceptance run <run_id>` 行；任一不满足就把
   `m0b.json` 的 `evidence` 改成 `partial` 并写 `log_error`，PC 据此退 `2`。
 - **旧帧不能冒充新 run**：应用每次点「开始」先删旧的 `m0b.json` / `screen.raw` /
-  `sha256.txt`，分享后删 raw/log；PC 另外要求 `pixel_sampled=true` 且
+  `sha256.txt`，分享后删 raw（**保留 log**：它也是 #99 的分享对象，删掉会让下一次
+  `appCreate` 早退时没有文件）；PC 另外要求 `pixel_sampled=true` 且
   `pixel_rgba` 与 `screen.raw` 的窗口中心一致，否则退 `2`。
 - **证据留存**：解出的三个文件复制到
   `<private-root>/evidence/109/<run_id>/`；台账 `evidence_sha256[]` 用**复制后**
   的文件按文件名升序计算，事后可复核。
+- **log 缺失的现场诊断**：`appCreate` 失败时应用先 `appDestroy` 再重试一次（上一次
+  运行遗留的 runtime 会让 `appCreate` 早退，早退同时跳过打开日志）；`m0b.json`
+  记 `app_create_status` / `log_path` / `log_bytes` / `log_has_run_header` /
+  `log_open`，这些只进私有证据。若分享时仍缺失，UI 提示「日志缺失，请重跑」，
+  同时按上面的 partial + `log_error` 打包，供下一次定位。
 - `--json` 必须在私有根内（否则退 `3`）；台账写同一 8 键，`commit` /
   `apk_sha256` / `run_id` / `ts_utc` 用 bundle 携带的值。
+- **`commit` 的出处**：它就是 `build_apk.sh` 构建时的 `git rev-parse HEAD`；在
+  GitHub PR 的 `pull_request` 构建里，checkout 的是 **PR merge commit**（内容等同
+  被合并的 head，但不是 head 自己的 sha）。核对证据时以产生该 APK 的 CI run 记录的
+  commit 为准，不要拿分支 head 直接比对。
 - **PixelCopy 结论**：窗口中心在真机上是否拿到 `0xff00ff00` 由 boss 的 [H]
   运行决定。失败时 `m0b.json` 记 `pixel_error`、`screen.raw` 仍是可判定的帧
   （PC 退 `2`），不把黑帧当绿。若真机确认 PixelCopy 不可用，切 MediaProjection

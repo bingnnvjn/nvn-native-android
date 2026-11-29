@@ -23,6 +23,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
@@ -123,6 +124,18 @@ public class M0bCheckActivity extends Activity {
     private String deviceModel;
     private String pageSize;
     private String buildVersion;
+
+    /**
+     * Diagnostics for the missing-log failure seen on a device: what
+     * {@code appCreate} returned, where the log should be, how many bytes are
+     * on disk, whether it has a run header, and whether the C side holds it
+     * open. They stay in the private evidence JSON.
+     */
+    private int appCreateStatus = -1;
+    private String logPath = "unknown";
+    private long logBytes;
+    private boolean logHasRunHeader;
+    private boolean logOpen;
 
     private int attachGeneration;
     private int attachPresents;
@@ -226,16 +239,64 @@ public class M0bCheckActivity extends Activity {
         // surface callback can reach a runtime that is not ready. onStart and
         // onResume already ran while the declaration was showing; with
         // `confirmed` false they did nothing, so the transitions are made here.
-        int status = ShellNative.appCreate(getFilesDir().getAbsolutePath());
+        String dataDir = getFilesDir().getAbsolutePath();
+        int status = ShellNative.appCreate(dataDir);
         if (status != NVA_OK) {
-            note("acceptance app create failed: status=" + status);
-        } else {
-            ShellNative.appStart();
-            ShellNative.appResume();
-            note("acceptance run " + runId + " on " + deviceModel
-                    + " / Android " + buildVersion);
+            // A runtime left alive by a share path that did not finish its
+            // teardown makes appCreate early-return, and the early return also
+            // skips opening the log. Tear it down and retry once: this run must
+            // own a fresh app and a fresh log.
+            note("acceptance app create failed: status=" + status
+                    + "; tearing down and retrying");
+            try {
+                ShellNative.appDestroy();
+            } catch (Throwable t) {
+                note("acceptance teardown failed: " + t);
+            }
+            status = ShellNative.appCreate(dataDir);
         }
+        appCreateStatus = status;
+        readLogInfo();
+        if (status != NVA_OK) {
+            note("acceptance app create failed after retry: status=" + status);
+            showMessage("运行时创建失败（status=" + status + "），请关闭应用后重试");
+            return;
+        }
+        ShellNative.appStart();
+        ShellNative.appResume();
+        note("acceptance run " + runId + " on " + deviceModel
+                + " / Android " + buildVersion);
+        // Re-read after the acceptance line: it is what ties the file to this
+        // run, and it only exists once the writer is open.
+        readLogInfo();
         showSurface();
+    }
+
+    /** What the C side says about its log file: path, bytes, run header, open. */
+    private void readLogInfo() {
+        try {
+            String info = ShellNative.shellLogInfo();
+            if (info == null) {
+                return;
+            }
+            String[] parts = info.split("\\|", -1);
+            if (parts.length >= 4) {
+                logPath = parts[0];
+                logBytes = Long.parseLong(parts[1]);
+                logHasRunHeader = "1".equals(parts[2]);
+                logOpen = "1".equals(parts[3]);
+            }
+        } catch (Throwable t) {
+            note("log info failed: " + t);
+        }
+    }
+
+    private void showMessage(String text) {
+        TextView message = new TextView(this);
+        message.setTextSize(18);
+        message.setPadding(48, 48, 48, 48);
+        message.setText(text);
+        setContentView(message);
     }
 
     private void showSurface() {
@@ -383,6 +444,13 @@ public class M0bCheckActivity extends Activity {
             json.put("vulkan_api", "unknown");
             json.put("page_size", pageSize);
             json.put("build_version", buildVersion);
+            // Private diagnostics for the missing-log failure. The path and
+            // model stay out of any public comment.
+            json.put("app_create_status", appCreateStatus);
+            json.put("log_path", logPath);
+            json.put("log_bytes", logBytes);
+            json.put("log_has_run_header", logHasRunHeader);
+            json.put("log_open", logOpen);
             json.put("run_id", runId);
             json.put("ts_utc", tsUtc);
             // The operator declared M0a green on the confirmation screen; this
@@ -485,7 +553,7 @@ public class M0bCheckActivity extends Activity {
             }
         }
         if (attempt >= PRESENT_ATTEMPTS) {
-            finishPixelAttempt(null, "no present within " + (PRESENT_ATTEMPTS
+            finishPixelAttempt(0, "no present within " + (PRESENT_ATTEMPTS
                     * PRESENT_RETRY_MS) + " ms");
             return;
         }
@@ -513,21 +581,21 @@ public class M0bCheckActivity extends Activity {
         int width = surfaceView.getWidth() > 0 ? surfaceView.getWidth() : attachedWidth;
         int height = surfaceView.getHeight() > 0 ? surfaceView.getHeight() : attachedHeight;
         if (width <= 0 || height <= 0) {
-            finishPixelAttempt(null, "surface has no size for PixelCopy");
+            finishPixelAttempt(0, "surface has no size for PixelCopy");
             return;
         }
         Bitmap bitmap;
         try {
             bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         } catch (Throwable t) {
-            finishPixelAttempt(null, "bitmap allocation failed: " + t);
+            finishPixelAttempt(0, "bitmap allocation failed: " + t);
             return;
         }
         try {
             PixelCopy.request(surfaceView, bitmap, new CopyFinished(bitmap), handler);
         } catch (Throwable t) {
             // The callback will not run; finish the phase here.
-            finishPixelAttempt(bitmap, "PixelCopy request failed: " + t);
+            finishPixelAttempt(0, "PixelCopy request failed: " + t);
         }
     }
 
@@ -548,26 +616,33 @@ public class M0bCheckActivity extends Activity {
                 pixelSampled = true;
                 pixelError = null;
                 note("acceptance pixel sampled 0x" + String.format(Locale.US, "%08x", pixel));
-                finishPixelAttempt(bitmap, null);
+                // The raw file and the JSON carry the same already-read value;
+                // the bitmap is never read a second time.
+                finishPixelAttempt(pixel, null);
             } else {
                 // A black or failed copy is recorded, never called green. The
                 // PC verifier compares the raw centre and exits 2.
-                finishPixelAttempt(bitmap, "PixelCopy result " + result);
+                finishPixelAttempt(0, "PixelCopy result " + result);
             }
         }
     }
 
     /**
-     * Writes the raw centre and finishes the phase, whatever happened. A raw
-     * write failure downgrades the run to unsampled: the frame was not stored,
-     * so the PC must not be handed a green claim it cannot verify.
+     * Writes the raw centre from the value already read and finishes the phase,
+     * whatever happened. Passing the {@code argb} in, instead of the bitmap,
+     * guarantees the raw bytes and {@code pixel_rgba} are the same pixel: the
+     * second device run read green once and then 0 from the same bitmap when it
+     * was read again.
+     *
+     * <p>A raw write failure downgrades the run to unsampled: the frame was not
+     * stored, so the PC must not be handed a green claim it cannot verify.
      */
-    private void finishPixelAttempt(Bitmap bitmap, String failure) {
+    private void finishPixelAttempt(int argb, String failure) {
         if (failure != null) {
             recordPixelFailure(failure);
         }
         try {
-            if (!writeRaw(bitmap)) {
+            if (!writeRaw(argb)) {
                 recordRawFailure("raw write failed");
             }
         } catch (Throwable t) {
@@ -616,28 +691,21 @@ public class M0bCheckActivity extends Activity {
     }
 
     /**
-     * Writes the window centre pixel in the app's raw format: {@code u32
-     * width = 1, u32 height = 1, u32 format = 1}, then the pixel's ARGB int as
-     * a little-endian u32 (bytes B, G, R, A). Sixteen bytes is all the gate
-     * reads.
+     * Writes one already-read window centre pixel in the app's raw format:
+     * {@code u32 width = 1, u32 height = 1, u32 format = 1}, then the pixel's
+     * ARGB int as a little-endian u32 (bytes B, G, R, A). Sixteen bytes is all
+     * the gate reads.
      *
-     * <p>The full frame is deliberately not copied: a 1080x2400 {@code int[]}
-     * plus a same-size buffer is a ~10 MB allocation on the PixelCopy callback
-     * and can fail on a phone. The first device run produced exactly that
-     * failure and left a placeholder raw.
+     * <p>The full frame is deliberately not copied, and the bitmap is not
+     * passed in: a 1080x2400 {@code int[]} plus a same-size buffer is a ~10 MB
+     * allocation on the PixelCopy callback, and the second device run read 0
+     * from the same bitmap on a second read. Taking the value that was already
+     * read makes the raw and {@code pixel_rgba} identical by construction.
      *
      * <p>Returns false when the bytes did not reach the disk, so the caller can
      * mark the pixel unsampled instead of reporting green it never stored.
      */
-    private boolean writeRaw(Bitmap bitmap) {
-        int argb = 0;
-        if (bitmap != null) {
-            int width = bitmap.getWidth();
-            int height = bitmap.getHeight();
-            if (width > 0 && height > 0) {
-                argb = bitmap.getPixel(width / 2, height / 2);
-            }
-        }
+    private boolean writeRaw(int argb) {
         ByteBuffer buffer = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
         buffer.putInt(1);
         buffer.putInt(1);
@@ -769,6 +837,14 @@ public class M0bCheckActivity extends Activity {
                 // the JSON partial and record why; the PC rejects it and the
                 // reason stays in the archive for the operator.
                 Log.i(TAG, "bundle log problem: " + logError);
+                // Best effort: tell the operator before the share sheet, even
+                // though the archive itself also records `log_error`.
+                try {
+                    Toast.makeText(activity, "日志缺失，本次证据不完整，请重跑",
+                            Toast.LENGTH_LONG).show();
+                } catch (Throwable t) {
+                    Log.i(TAG, "log toast failed: " + t);
+                }
                 if (json != null) {
                     try {
                         json.put("evidence", "partial");
@@ -858,12 +934,13 @@ public class M0bCheckActivity extends Activity {
             // launch would offer the same bundle again.
             deleteQuietly(evidence);
         }
-        // The raw frame and log belong to this run only. Leaving them behind
-        // is how a later, unsampled run could find an old green frame; the
-        // next run deletes them again at start, and this keeps them from
-        // being mistaken for current evidence in between.
+        // The raw frame belongs to this run only, so it goes: leaving it would
+        // let a later, unsampled run inherit an old green frame. The log is
+        // kept: it is also the #99 share target, and deleting it leaves a
+        // later appCreate with no file if it early-returns. A later run
+        // appends its own run header, and the bundle refuses a log that does
+        // not name that run.
         deleteQuietly(new File(directory, EVIDENCE_RAW));
-        deleteQuietly(new File(directory, EVIDENCE_LOG));
     }
 
     private static void deleteQuietly(File file) {
