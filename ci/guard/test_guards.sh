@@ -434,4 +434,37 @@ expect_out "check_style: clippy FAILED" run_style all
 
 expect_rc 2 run_style bogus
 
+# --- coverage ---------------------------------------------------------------
+# Every guard is either exercised above or declared external with its owner
+# job. A new guard file in neither list fails this test on purpose.
+# This is file-level: a new branch inside an existing guard still needs its own
+# case; the 2026-11-28 #95 gap is recorded in work/89/review-log.md.
+tested=(
+  check_artifact.sh check_doc_refs.py check_header_collision.sh
+  check_layout_assertions.sh check_private_root.sh check_shell_apk.sh
+  check_style.sh check_workspace.sh scan_magic.py scan_personal.py
+  scan_tree.sh
+)
+external=(
+  check_derived_ledger.py  # guard job step; needs the real DERIVED ledger
+  check_docs.sh            # guard job step; needs the real README
+  check_manifest.sh        # shell-apk job; needs aapt2 and an APK
+  scan_apk.sh              # shell-apk job; needs an APK
+)
+missing=0
+for f in ci/guard/*.sh ci/guard/*.py; do
+  base=${f##*/}
+  [[ $base == test_guards.sh ]] && continue
+  found=0
+  for name in "${tested[@]}" "${external[@]}"; do
+    [[ $base == "$name" ]] && found=1
+  done
+  if (( ! found )); then
+    echo "guard-self-test: $base has no test or external reason" >&2
+    missing=1
+  fi
+done
+((missing == 0)) || exit 1
+echo "guard self-tests: coverage OK ($((${#tested[@]} + ${#external[@]})) guards)"
+
 echo "guard self-tests OK"
